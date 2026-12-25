@@ -52,9 +52,9 @@ dsh plugin --profile web add @weibaohui/dsh-favorites -w
 - 会话行操作全部走宿主一等插槽，零 DOM 手术：`sidebar.workspaces.session.menu.item`（order 500）、`sidebar.workspaces.session.row.action`（order 250）、`sidebar.panellist` + `main` keyed slot（order -95）
 - **fork 关系字段名注意**：客户端 `sessions.list` 运行时行的 lineage 字段叫 `parentId`（类型声明 `SessionSummary.parentSessionId` 只对应冷摘要面），且 fork 出的子行要等一次 `sessions.refresh()` 才带上它——图布局两种字段名都认，面板 fork 成功后会主动刷新一次宿主列表
 - 数据存宿主 `storageDomain`（域 `dsh_favorites`，表 `folders` + `entries`，每表带 `valueSchema`，坏记录 `backup-and-skip`），插件卸载不清数据，重装即回
-- HTTP API（`/dsh-favorites/api/*`）每条路由先过 `connection.requestRejection` 信任栅栏（Host/Origin + 浏览器认证），存储写入全部 `await`（表 put 返回 Promise，200 即已落盘）
+- HTTP API（`/dsh-favorites/api/*`）声明 `auth: 'required'`：DSH 0.3+ 由 webServer 在进入 handler 前完成 Host/Origin + 浏览器认证并传入 owner peer（插件再校验 owner/未中止）；旧宿主（≤ 0.2.2，无 peer 参数）回退 `connection.requestRejection`。进入插件 handler 后的鉴权拒绝统一返回非空 JSON，存储写入全部 `await`（表 put 返回 Promise，200 即已落盘）
 - 控制台诊断口：`window.__dshFavorites`（`services()` / `sessionsSnap()` / `graph()`），与生态其他插件的 `window.__dshXxx` 惯例一致
-- 离线验证：`npm test`（42 项：schema/归一化/路由旅程/栅栏拒绝/关系图布局/boot 冒烟）；`npm run verify:storage` 用宿主真实存储包做「写入 → 关闭 → 重启 → 逐字读回」旅程（缺包自动跳过）
+- 离线验证：`npm test`（48 项：schema/归一化/路由旅程/鉴权契约/关系图布局/boot 冒烟）；`npm run verify:storage` 用宿主真实存储包做「写入 → 关闭 → 重启 → 逐字读回」旅程（缺包自动跳过）
 
 ## 联系我 :飞书群
 
@@ -66,7 +66,8 @@ dsh plugin --profile web add @weibaohui/dsh-favorites -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.1.0 | 0.2.0-rc.2 | 当前版本，已在 @deepseek-ai/dsh@0.2.0-rc.2 下真机安装验证运行 |
+| 0.1.2 | 0.3.0-rc.4 | 适配 DSH 0.3 宿主鉴权契约：新宿主路由声明 `auth: 'required'` 并使用宿主传入的 owner peer；旧宿主（≤ 0.2.2）保留 `connection.requestRejection` 回退；进入插件 handler 后的鉴权拒绝统一返回非空 JSON，`connection` 访问/调用异常 fail-closed 403 |
+| 0.1.0 | 0.2.0-rc.2 | 首个公开版本，已在 @deepseek-ai/dsh@0.2.0-rc.2 下真机安装验证运行 |
 
 > **发版约定**：每次发布新版本时，请在上表追加一行，记录该插件版本实际验证所用的 `@deepseek-ai/dsh` 版本。`package.json` 的 `engines.dsh` 声明最低支持版本；本表记录实际验证版本，二者配合使用。
 

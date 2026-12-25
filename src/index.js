@@ -175,33 +175,105 @@ function newFolderId() {
   return 'f-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
 }
 
+// ── DSH 0.3 宿主鉴权契约 ─────────────────────────────────────────────────
+// 0.3.x 已移除 connection.requestRejection：webServer 按路由 auth:'required'
+// 在进入 handler 前完成 Host/Origin + 凭据准入，并把准入的 Peer 作为末尾参数
+// 传入。旧宿主（<= 0.2.2）只传 (req, res)，继续用 requestRejection 兜底。
+// 进入插件 handler 后的鉴权拒绝都返回非空 JSON；访问/调用抛错一律 fail-closed
+// 403。0.3.x 宿主在进入 handler 前的准入失败由宿主直接返回纯文本（无 peer 时
+// 503、peer 已中止时 401；真实组合下无凭据通常由 connection 返回 401）。
+
+function normalizeAuthStatus(status) {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403
+}
+
+function authErrorMessage(status) {
+  if (status === 401) return 'unauthorized: connection trust check rejected the request'
+  if (status === 503) return 'authentication unavailable: connection trust check failed'
+  return 'forbidden: connection trust check rejected the request'
+}
+
+function sendAuthError(res, status, error) {
+  const safe = normalizeAuthStatus(status)
+  const message = typeof error === 'string' && error !== '' ? error : authErrorMessage(safe)
+  try {
+    res.writeHead(safe, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: message }))
+  } catch { /* 客户端早断：响应写不回去就算了 */ }
+}
+
+function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
+  if (hasPeerArg) {
+    try {
+      if (peer === null || typeof peer !== 'object') {
+        return { status: 403, error: 'forbidden: authenticated peer required' }
+      }
+      if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
+        return { status: 401, error: 'unauthorized: peer is no longer active' }
+      }
+      const principal = peer.principal
+      if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
+        return { status: 403, error: 'forbidden: owner access required' }
+      }
+      return undefined
+    } catch {
+      return { status: 403, error: 'forbidden: peer validation failed' }
+    }
+  }
+  let connection
+  try {
+    connection = ctx.connection
+  } catch {
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+  if (connection === undefined || connection === null) return undefined
+  try {
+    // 必须保留 connection 作为 receiver 直接调用（不能先解构再裸调用）：真实旧
+    // 宿主的 Cordis service 方法依赖 this（requestRejection 内部会调用 this.admit）。
+    if (typeof connection.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req)
+      if (rejection === undefined) return undefined
+      const status = normalizeAuthStatus(rejection)
+      return { status, error: authErrorMessage(status) }
+    }
+    // 只有 admit() 的过渡宿主本应经 webServer 传入 peer；没有 peer 就 fail-closed。
+    // 两者都没有的更早宿主没有鉴权栅栏，保持放行。
+    if (typeof connection.admit === 'function') {
+      return { status: 403, error: 'forbidden: authenticated peer required' }
+    }
+    return undefined
+  } catch {
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+}
+
 /**
  * The HTTP API handler factory. Split from `apply` so offline tests can
- * drive the full request journey (barrier → dispatch → storage) against a
- * mock domain and a mock `requestRejection`.
+ * drive the full request journey (barrier → dispatch → storage).
  *
  * @param options.whenReady - Promise of `{ folders, entries }` table pair;
  *   every request awaits it first (the domain opens asynchronously, and an
  *   early save must never be silently dropped).
- * @param options.rejectRequest - the connection service's trust barrier;
- *   `undefined` (absent service) lets the request through, matching the
- *   host's own semantics.
+ * @param options.resolveAuth - (req, hasPeerArg, peer) → { status, error } | undefined;
+ *   new host passes an admitted owner peer, legacy host falls back here.
  * @returns the webServer route handler.
  */
-function createApiHandler({ whenReady, rejectRequest } = {}) {
-  return async function handler(req, res) {
+function createApiHandler({ whenReady, resolveAuth } = {}) {
+  return async function handler(req, res, ...hostArgs) {
     const sendJson = (res2, status, payload) => {
       if (res2.headersSent) return
       res2.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res2.end(JSON.stringify(payload))
     }
     try {
-      // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-      // 加浏览器认证。缺了它，收藏数据就能被任意网页跨站读写。
-      const rejection = typeof rejectRequest === 'function' ? rejectRequest(req) : undefined
-      if (rejection !== undefined) {
-        res.writeHead(rejection)
-        res.end()
+      // 与其它 host 路由一致的信任栅栏：新宿主（0.3.x）由 webServer 按
+      // auth:'required' 准入并传入 owner peer；旧宿主回退到 requestRejection。
+      // 新宿主路径绝不触碰 connection API。
+      const authError = typeof resolveAuth === 'function'
+        ? resolveAuth(req, hostArgs.length > 0, hostArgs[hostArgs.length - 1])
+        : undefined
+      if (authError !== undefined) {
+        sendAuthError(res, authError.status, authError.error)
         return
       }
 
@@ -374,21 +446,16 @@ const plugin = {
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
+      // 新宿主（0.3.x）由 webServer 按 auth:'required' 完成准入并传入 owner
+      // peer；旧宿主只传 (req, res)，由 resolvePermissionRejection 回退到
+      // connection.requestRejection。
+      auth: 'required',
       handler: createApiHandler({
         whenReady: whenReady.then((tables) => {
           if (!tables.folders || !tables.entries) throw new Error('storage tables unavailable')
           return tables
         }),
-        rejectRequest: (req) => {
-          try {
-            const connection = ctx.get('connection')
-            return connection && typeof connection.requestRejection === 'function'
-              ? connection.requestRejection(req)
-              : undefined
-          } catch {
-            return undefined
-          }
-        },
+        resolveAuth: (req, hasPeerArg, peer) => resolvePermissionRejection(ctx, req, hasPeerArg, peer),
       }),
     }), 'dsh-favorites: api route')
 

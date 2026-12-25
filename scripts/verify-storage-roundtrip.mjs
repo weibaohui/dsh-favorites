@@ -66,14 +66,14 @@ try {
 
   // Boot 1: write a folder, a nested folder, and a favorite.
   const boot1 = await openTables(backend)
-  const handler1 = createApiHandler({ whenReady: Promise.resolve(boot1.tables), rejectRequest: undefined })
+  const handler1 = createApiHandler({ whenReady: Promise.resolve(boot1.tables), resolveAuth: undefined })
   const folder = (await call(handler1, 'PUT', '/dsh-favorites/api/folder', { name: '研究' })).body.folder
   await call(handler1, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-1', folderId: folder.id, name: '别名', note: '备注' })
   await boot1.close()
 
   // Boot 2: a fresh facility over the same medium must read everything back.
   const boot2 = await openTables(backend)
-  const handler2 = createApiHandler({ whenReady: Promise.resolve(boot2.tables), rejectRequest: undefined })
+  const handler2 = createApiHandler({ whenReady: Promise.resolve(boot2.tables), resolveAuth: undefined })
   const state = await call(handler2, 'GET', '/dsh-favorites/api/state')
 
   const okFolder = state.body.folders.length === 1 && state.body.folders[0].id === folder.id && state.body.folders[0].name === '研究'
@@ -88,7 +88,7 @@ try {
   await boot2.close()
 
   const boot3 = await openTables(backend)
-  const state3 = await call(createApiHandler({ whenReady: Promise.resolve(boot3.tables), rejectRequest: undefined }), 'GET', '/dsh-favorites/api/state')
+  const state3 = await call(createApiHandler({ whenReady: Promise.resolve(boot3.tables), resolveAuth: undefined }), 'GET', '/dsh-favorites/api/state')
   await boot3.close()
 
   const okSecondWrite = state3.body.entries.some((entry) => entry.sessionId === 's-2')
