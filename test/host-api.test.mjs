@@ -303,9 +303,10 @@ function makeApplyHarness(options = {}) {
     }
   } else {
     connection = {
-      requestRejection: () => {
+      admit() { return options.rejection },
+      requestRejection() {
         authCalls.requestRejection += 1
-        return options.rejection
+        return this.admit()
       },
     }
   }
@@ -371,6 +372,8 @@ test('auth 契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 4
       { peer: {}, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { principal: { kind: 'user' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
     ]
     for (const item of cases) {
       const res = await call(env.route.handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-1' }, { mode: 'new', peer: item.peer })
@@ -449,5 +452,23 @@ test('auth 契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail
     assertJsonAuthError(await call(throwingGetter.route.handler, 'GET', '/dsh-favorites/api/state'), 403, /trust check failed/i)
   } finally {
     throwingGetter.dispose()
+  }
+})
+
+test('auth 契约：旧宿主非法状态码一律回落 403 非空 JSON 且不落库', async () => {
+  for (const status of [200, 399, 600, 999, '401', NaN]) {
+    const env = makeApplyHarness({ rejection: status })
+    try {
+      const res = await call(env.route.handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-x' })
+      assert.equal(res.status, 403)
+      assert.match(res.headers['content-type'] || '', /^application\/json/)
+      assert.match(res.headers['cache-control'] || '', /no-store/)
+      assert.ok(res.rawBody !== '' && typeof res.body.error === 'string' && res.body.error.length > 0)
+      assert.match(res.body.error, /forbidden/i)
+      assert.equal(env.tables.entries.keys().length, 0, 'rejected requests must not write')
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
   }
 })
