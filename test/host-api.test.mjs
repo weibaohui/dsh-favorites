@@ -38,12 +38,12 @@ function mockTables() {
 }
 
 /** Drive one request through the handler and capture the response. */
-async function call(handler, method, path, body) {
+async function call(handler, method, path, body, options = {}) {
   const chunks = []
   const res = {
     headersSent: false,
     statusCode: 0,
-    writeHead(status, headers) { res.headersSent = true; res.statusCode = status; res.headers = headers },
+    writeHead(status, headers) { res.headersSent = true; res.statusCode = status; res.headers = {}; for (const [key, value] of Object.entries(headers || {})) res.headers[key.toLowerCase()] = value },
     end(payload) { chunks.push(payload == null ? '' : String(payload)) },
   }
   const req = {
@@ -54,15 +54,16 @@ async function call(handler, method, path, body) {
       if (event === 'data' && body !== undefined) fn(Buffer.from(JSON.stringify(body)))
     },
   }
-  await handler(req, res)
+  if (options.mode === 'new') await handler(req, res, options.peer)
+  else await handler(req, res)
   const text = chunks.join('')
-  return { status: res.statusCode, body: text ? JSON.parse(text) : null }
+  return { status: res.statusCode, headers: res.headers || {}, rawBody: text, body: text ? JSON.parse(text) : null }
 }
 
-function makeHandler(tables, rejectRequest) {
+function makeHandler(tables, resolveAuth) {
   return createApiHandler({
     whenReady: Promise.resolve(tables || mockTables()),
-    rejectRequest,
+    resolveAuth,
   })
 }
 
@@ -143,7 +144,7 @@ test('moving a folder under its own descendant is refused, siblings are fine', (
 
 test('trust barrier rejects every route before any storage touch', async () => {
   const tables = mockTables()
-  const handler = makeHandler(tables, () => 401)
+  const handler = makeHandler(tables, () => ({ status: 401, error: 'unauthorized: test barrier' }))
   for (const [method, path] of [
     ['GET', '/dsh-favorites/api/state'],
     ['PUT', '/dsh-favorites/api/entry'],
@@ -278,10 +279,175 @@ test('whenReady gate: early writes wait for the domain instead of being dropped'
   let release
   const whenReady = new Promise((resolve) => { release = resolve })
   const tables = mockTables()
-  const handler = createApiHandler({ whenReady, rejectRequest: undefined })
+  const handler = createApiHandler({ whenReady, resolveAuth: undefined })
   const pending = call(handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 'early' })
   release(tables)
   const { status } = await pending
   assert.equal(status, 200)
   assert.equal(tables.entries.get('early').sessionId, 'early')
+})
+
+// ── DSH 0.3 鉴权契约（apply 注册路由：auth:'required' + owner peer，旧宿主回退）──
+
+function makeApplyHarness(options = {}) {
+  const routes = []
+  const cleanups = []
+  const authCalls = { requestRejection: 0, admit: 0 }
+  let connection
+  if (Object.prototype.hasOwnProperty.call(options, 'connection')) {
+    connection = options.connection
+  } else if (options.mode === 'new') {
+    connection = {
+      requestRejection: () => { authCalls.requestRejection += 1; return 403 },
+      admit: () => { authCalls.admit += 1; return { rejection: 403 } },
+    }
+  } else {
+    connection = {
+      requestRejection: () => {
+        authCalls.requestRejection += 1
+        return options.rejection
+      },
+    }
+  }
+  const tables = mockTables()
+  const ctx = {
+    storageDomain: {
+      open: async () => ({
+        table: (name) => tables[name],
+        close: async () => {},
+      }),
+    },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    effect: (fn) => {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    },
+    logger: { info() {}, warn() {} },
+  }
+  if (connection !== undefined) ctx.connection = connection
+  Host.apply(ctx)
+  const route = routes.find((item) => item.path === '/dsh-favorites/api')
+  assert.ok(route, 'API route must be registered')
+  return { route, ctx, tables, getAuthCalls: () => ({ ...authCalls }), dispose: () => { for (const cleanup of cleanups) try { cleanup() } catch {} } }
+}
+
+const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
+
+function assertJsonAuthError(res, status, pattern) {
+  assert.equal(res.status, status)
+  assert.match(res.headers['content-type'] || '', /^application\/json/)
+  assert.match(res.headers['cache-control'] || '', /no-store/)
+  assert.notEqual(res.rawBody, '', '拒绝响应必须是非空 JSON')
+  assert.equal(typeof res.body.error, 'string')
+  assert.ok(res.body.error.length > 0)
+  if (pattern) assert.match(res.body.error, pattern)
+}
+
+test('auth 契约：路由声明 auth required，新宿主 owner peer 读写状态且不触碰旧 connection API', async () => {
+  const env = makeApplyHarness({ mode: 'new' })
+  try {
+    assert.equal(env.route.auth, 'required')
+    assert.equal(env.route.kind, 'prefix')
+
+    const state = await call(env.route.handler, 'GET', '/dsh-favorites/api/state', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(state.status, 200)
+    assert.deepEqual(state.body, { folders: [], entries: [] })
+
+    const saved = await call(env.route.handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-1', note: 'hi' }, { mode: 'new', peer: ownerPeer() })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.entry.note, 'hi')
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 403/401 且不落库', async () => {
+  const env = makeApplyHarness({ mode: 'new' })
+  try {
+    const cases = [
+      { peer: undefined, status: 403, pattern: /peer/i },
+      { peer: null, status: 403, pattern: /peer/i },
+      { peer: {}, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+    ]
+    for (const item of cases) {
+      const res = await call(env.route.handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-1' }, { mode: 'new', peer: item.peer })
+      assertJsonAuthError(res, item.status, item.pattern)
+    }
+    assert.equal(env.tables.entries.keys().length, 0, 'rejected requests must not write')
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：新宿主下 connection getter 抛错也不影响 owner peer', async () => {
+  const env = makeApplyHarness({ mode: 'new' })
+  try {
+    Object.defineProperty(env.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    const res = await call(env.route.handler, 'GET', '/dsh-favorites/api/state', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(res.status, 200)
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：旧宿主 requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
+  for (const status of [401, 403, 503]) {
+    const env = makeApplyHarness({ rejection: status })
+    try {
+      const res = await call(env.route.handler, 'GET', '/dsh-favorites/api/state')
+      assertJsonAuthError(res, status, status === 401 ? /unauthorized/i : status === 503 ? /unavailable/i : /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+  const allowed = makeApplyHarness({ rejection: undefined })
+  try {
+    const ok = await call(allowed.route.handler, 'GET', '/dsh-favorites/api/state')
+    assert.equal(ok.status, 200)
+    assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
+  } finally {
+    allowed.dispose()
+  }
+})
+
+test('auth 契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail-closed 403 JSON', async () => {
+  for (const connection of [undefined, null]) {
+    const env = makeApplyHarness({ connection })
+    try {
+      const res = await call(env.route.handler, 'GET', '/dsh-favorites/api/state')
+      assert.equal(res.status, 200)
+    } finally {
+      env.dispose()
+    }
+  }
+  const admitOnly = makeApplyHarness({ connection: { admit: () => ({ rejection: 403 }) } })
+  try {
+    assertJsonAuthError(await call(admitOnly.route.handler, 'GET', '/dsh-favorites/api/state'), 403, /peer/i)
+  } finally {
+    admitOnly.dispose()
+  }
+  const throwingCall = makeApplyHarness({ connection: { requestRejection: () => { throw new Error('trust service exploded') } } })
+  try {
+    assertJsonAuthError(await call(throwingCall.route.handler, 'GET', '/dsh-favorites/api/state'), 403, /trust check failed/i)
+  } finally {
+    throwingCall.dispose()
+  }
+  const throwingGetter = makeApplyHarness()
+  try {
+    Object.defineProperty(throwingGetter.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    assertJsonAuthError(await call(throwingGetter.route.handler, 'GET', '/dsh-favorites/api/state'), 403, /trust check failed/i)
+  } finally {
+    throwingGetter.dispose()
+  }
 })
