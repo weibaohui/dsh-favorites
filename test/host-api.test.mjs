@@ -456,7 +456,7 @@ test('auth 契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail
 })
 
 test('auth 契约：旧宿主非法状态码一律回落 403 非空 JSON 且不落库', async () => {
-  for (const status of [200, 399, 600, 999, '401', NaN]) {
+  for (const status of [200, 302, 399, 600, 999, '401', NaN, null, true, false, 0]) {
     const env = makeApplyHarness({ rejection: status })
     try {
       const res = await call(env.route.handler, 'PUT', '/dsh-favorites/api/entry', { sessionId: 's-x' })

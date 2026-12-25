@@ -232,7 +232,7 @@ function resolvePermissionRejection(ctx, req, hasPeerArg, peer) {
     // 宿主的 Cordis service 方法依赖 this（requestRejection 内部会调用 this.admit）。
     if (typeof connection.requestRejection === 'function') {
       const rejection = connection.requestRejection(req)
-      if (rejection === undefined || rejection === null) return undefined
+      if (rejection === undefined) return undefined
       const status = normalizeAuthStatus(rejection)
       return { status, error: authErrorMessage(status) }
     }
